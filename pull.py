@@ -19,6 +19,7 @@ from pathlib import Path
 from statistics import mean
 
 from sources import hevy_csv
+import sync_state
 
 ROOT = Path(__file__).resolve().parent
 OPTIONAL = {"spo2", "respiratory_rate", "skin_temp", "weight"}
@@ -87,8 +88,31 @@ def _aware(iso: str) -> datetime:
     return dt if dt.tzinfo else dt.astimezone()  # Hevy times are local, no zone
 
 
+def _window_key(start: datetime, end: datetime) -> str:
+    return f"{start.astimezone(timezone.utc).isoformat()}/{end.astimezone(timezone.utc).isoformat()}"
+
+
+def previous_workout_hr(previous: dict) -> dict:
+    if isinstance(previous.get("workout_hr_cache"), dict):
+        return previous["workout_hr_cache"]
+    # In pre-cache data, max_hr came from this request, not the exercise API.
+    stamp = previous.get("pulled_at")
+    if not stamp:
+        return {}
+    windows = {}
+    for s in previous.get("sessions", []):
+        if "hevy" in s.get("sources", []) and s.get("max_hr") is not None:
+            st = _aware(s["start"])
+            en = _aware(s["end"]) if s.get("end") else st + timedelta(minutes=60)
+            windows[_window_key(st, en)] = {
+                "value": {"avg_hr": s.get("avg_hr"), "max_hr": s["max_hr"]}, "last_success": stamp}
+    return windows
+
+
 def merge_sessions(hevy_workouts: list[dict], air_exercise: list[dict] | None,
-                   client, errors: list[str]) -> list[dict]:
+                   client, errors: list[str], previous_hr: dict | None = None,
+                   next_hr: dict | None = None, hr_states: list | None = None,
+                   stamp: str | None = None) -> list[dict]:
     """One session per real workout. Hevy gives the lifts, the Air gives HR and calories."""
     air = list(air_exercise or [])
     used: set[str] = set()
@@ -111,15 +135,26 @@ def merge_sessions(hevy_workouts: list[dict], air_exercise: list[dict] | None,
             s.update(sources=["hevy", "fitbit_air"], air_exercise_id=best["id"], air_type=best["type"],
                      avg_hr=best["avg_hr"], calories=best["calories"], hr_zones=best.get("hr_zones"))
         if client is not None and s["max_hr"] is None:
+            key = _window_key(st, en)
             try:
                 from sources import google_health as gh
                 hr = gh.heart_rate_window(client, st, en)
-                if hr:
-                    s.update(avg_hr=s["avg_hr"] or hr["avg_hr"], max_hr=hr["max_hr"])
-                    if "fitbit_air" not in s["sources"]:
-                        s["sources"].append("fitbit_air")
+                entry = {"value": hr, "last_success": stamp}
+                state = {"status": "ok" if hr else "empty", "last_success": stamp}
             except Exception as e:
                 errors.append(f"heart-rate window for {w['start']}: {e}")
+                entry = (previous_hr or {}).get(key)
+                hr = entry["value"] if entry else None
+                state = {"status": "stale" if entry else "error",
+                         "last_success": entry["last_success"] if entry else None}
+            if next_hr is not None and entry is not None:
+                next_hr[key] = entry
+            if hr_states is not None:
+                hr_states.append(state)
+            if hr:
+                s.update(avg_hr=s["avg_hr"] or hr["avg_hr"], max_hr=hr["max_hr"])
+                if "fitbit_air" not in s["sources"]:
+                    s["sources"].append("fitbit_air")
         sessions.append(s)
     for a in air:
         if a["id"] not in used:
@@ -204,8 +239,9 @@ def baselines(daily: list[dict]) -> dict:
 
 # ---------------------------------------------------------------- coverage
 
-def coverage(g: dict | None, hevy: dict, google_errors: list[str]) -> tuple[list[list[str]], list[str]]:
+def coverage(g: dict | None, hevy: dict, google_errors: list[str], metric_sync: dict | None = None) -> tuple[list[list[str]], list[str]]:
     rows, warnings = [], []
+    metric_sync = metric_sync or {}
     if g is None:
         rows.append(["Fitbit Air", "(all)", "-", "-", "-", "skipped (--no-google)"])
     else:
@@ -220,8 +256,12 @@ def coverage(g: dict | None, hevy: dict, google_errors: list[str]) -> tuple[list
                 rows.append(["Fitbit Air", key, "-", "-", "-", "not available"])
                 continue
             dates = sorted(r.get("date") or r["start"][:10] for r in recs)
+            state = metric_sync.get(key, {})
+            label = "ok" if recs else "no data"
+            if state.get("status") == "stale":
+                label = "stale; last success " + state["last_success"]
             rows.append(["Fitbit Air", key, str(len(recs)), dates[0] if dates else "-",
-                         dates[-1] if dates else "-", "ok" if recs else "no data"])
+                         dates[-1] if dates else "-", label])
         for src, types in other_sources(g).items():
             n = sum(t["records"] for t in types.values())
             rows.append([src.replace("_", " ").title(), ", ".join(types), str(n),
@@ -245,6 +285,12 @@ def coverage(g: dict | None, hevy: dict, google_errors: list[str]) -> tuple[list
         if air_ex and hevy.get("export_date") and air_ex[-1]["start"][:10] > hevy["export_date"]:
             warnings.append(f"Hevy export is from {hevy['export_date']} but the Air logged a workout on "
                             f"{air_ex[-1]['start'][:10]}. Re-export from Hevy if you lifted since.")
+    for key, state in sync_state.issues(metric_sync).items():
+        label = sync_state.METRIC_LABELS.get(key, key)
+        if state["status"] == "stale":
+            warnings.append(f"{label}: stale, last successful sync {state['last_success']}.")
+        else:
+            warnings.append(f"{label}: could not sync; no cached result.")
     warnings += [f"API error: {e}" for e in google_errors]
     return rows, warnings
 
@@ -281,9 +327,11 @@ def main() -> int:
 
 
 def run(days: int = 90, no_google: bool = False, debug: bool = False, interactive: bool = True) -> dict:
-    """One full pull + render. Returns {"status": "ok" | "signin_needed" | "error", "message", "pulled_at"}."""
+    """One pull + render. A partial result updates the page without hiding failed requests."""
     days = max(1, min(days, 90))
-    since = date.today() - timedelta(days=days)
+    today = date.today()
+    since = today - timedelta(days=days)
+    previous = sync_state.read_previous(ROOT / "data.json")
 
     print(f"Pulling the last {days} days...")
     # Hevy: keep a full year for the gym tracker; only the last `days` get merged with Air heart rate.
@@ -302,16 +350,48 @@ def run(days: int = 90, no_google: bool = False, debug: bool = False, interactiv
                 return {"status": "signin_needed", "message": str(e)}
             return {"status": "error", "message": f"Google Health pull failed before any data: {e}"}
 
+    stamp = datetime.now(timezone.utc).astimezone().isoformat(timespec="microseconds")
+    if g is not None:
+        g, google_cache, metric_sync = sync_state.retain_metrics(g, previous, since, today, stamp)
+    else:
+        # --no-google is intentional: show Hevy only, but don't destroy the cache
+        # that would protect the next real Google pull.
+        google_cache = previous.get("google_cache")
+        if not isinstance(google_cache, dict):
+            google_cache = sync_state.legacy_cache(previous)
+        metric_sync = {}
+
     recent_hevy = [w for w in hevy["workouts"] if w["start"][:10] >= since.isoformat()]
-    sessions = merge_sessions(recent_hevy, _recs(g, "exercise"), client, g_errors)
+    old_hr = previous_workout_hr(previous)
+    new_hr, hr_states = {}, []
+    sessions = merge_sessions(recent_hevy, _recs(g, "exercise"), client, g_errors,
+                              old_hr, new_hr, hr_states, stamp)
+    if g is None:
+        new_hr = old_hr  # --no-google is not an API failure or a successful empty query
+    if hr_states:
+        failed = [x for x in hr_states if x["status"] in ("stale", "error")]
+        cached = [x["last_success"] for x in failed if x["last_success"]]
+        metric_sync["workout_hr"] = {
+            "status": ("stale" if cached else "error") if failed else
+                      ("ok" if any(x["status"] == "ok" for x in hr_states) else "empty"),
+            "last_success": min(cached, key=datetime.fromisoformat) if cached else (None if failed else stamp),
+        }
+        # Multiple workouts can have different outcomes; do not imply that
+        # cached values cover every window that failed.
+        if failed:
+            metric_sync["workout_hr"].update(failed_windows=len(failed), cached_windows=len(cached))
+
     daily = build_daily(g or {}, days)
 
     data = {
-        "pulled_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+        "pulled_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="microseconds"),
+        "google_cache": google_cache,
+        "workout_hr_cache": new_hr,
+        "metric_sync": metric_sync,
         "range": {"start": since.isoformat(), "end": date.today().isoformat(), "days": days},
         "sources": {
             "fitbit_air": {"label": "Fitbit Air via Google Health",
-                           "status": "skipped" if g is None else ("partial" if g_errors else "ok")},
+                           "status": "skipped" if g is None else ("partial" if g_errors or sync_state.issues(metric_sync) else "ok")},
             "hevy": {"label": f"Hevy (export {hevy.get('export_date', '-')})", "status": hevy["status"],
                      "export_file": hevy.get("export_file"), "export_date": hevy.get("export_date"),
                      "unit": hevy.get("unit")},
@@ -327,20 +407,26 @@ def run(days: int = 90, no_google: bool = False, debug: bool = False, interactiv
         "weight": _recs(g, "weight"),
     }
 
-    rows, warnings = coverage(g, hevy, g_errors)
+    rows, warnings = coverage(g, hevy, g_errors, metric_sync)
     report = f"Pulled {data['pulled_at']}\n\n{table(rows)}\n"
     if warnings:
         report += "\nWarnings:\n" + "\n".join(f"- {w}" for w in warnings) + "\n"
     data["warnings"] = warnings
 
-    (ROOT / "data.json").write_text(json.dumps(data, indent=2, default=str))
+    # Never leave a truncated next-sync cache if the process is interrupted.
+    tmp = ROOT / "data.json.tmp"
+    tmp.write_text(json.dumps(data, indent=2, default=str))
+    tmp.replace(ROOT / "data.json")
     (ROOT / "coverage.txt").write_text(report)
     print("\n" + report)
     print(f"Wrote data.json ({len(daily)} days, {len(sessions)} sessions) and coverage.txt")
     import render  # refresh the dashboard's DATA object
     if render.main() != 0:
         return {"status": "error", "message": "render.py could not update build/index.html"}
-    return {"status": "ok", "message": "Synced", "pulled_at": data["pulled_at"], "warnings": warnings}
+    partial = bool(g_errors or sync_state.issues(metric_sync))
+    return {"status": "partial" if partial else "ok",
+            "message": "Some metrics could not sync" if partial else "Synced",
+            "pulled_at": data["pulled_at"], "warnings": warnings, "metric_sync": metric_sync}
 
 
 if __name__ == "__main__":

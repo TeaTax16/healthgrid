@@ -53,6 +53,7 @@ def feed(d: dict) -> dict:
     out = {
         "date": daily[-1]["date"] if daily else None,
         "pulled_at": d.get("pulled_at"),
+        "metric_sync": d.get("metric_sync", {}),
         "grid": grid,
         "hrv": metric("hrv"), "resting_hr": metric("resting_hr"),
         "steps": metric("steps"), "sleep": None,

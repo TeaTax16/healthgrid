@@ -44,6 +44,8 @@ main{margin-left:var(--rail);padding:40px 32px 96px}
 .sync .spin{display:inline-flex;gap:2px}.sync .spin::before,.sync .spin::after,.sync .spin b{content:"";width:7px;height:7px;border-radius:1.5px;background:var(--text-2);animation:pulse 1s ease-in-out infinite}.sync .spin b{animation-delay:.15s}.sync .spin::after{animation-delay:.3s}
 @keyframes pulse{50%{opacity:.25}}
 .sync.err{color:var(--err)}
+.sync-alert{font:400 14px/1.5 var(--sans);color:var(--err);padding:10px 12px;margin:0 0 20px;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface)}
+.sync-alert a{color:var(--cool)}
 .sync button{font:500 13px var(--sans);padding:4px 12px;border-radius:6px;border:1px solid var(--line);background:var(--accent);color:var(--on-accent);cursor:pointer}
 .sync button:hover{background:var(--accent-hi)}
 .sync button:disabled{opacity:.6;cursor:wait}
@@ -501,7 +503,23 @@ function card(o){
 }
 const legend = (items) => `<div class="legend">${items.map(([c, t, sq]) => `<span><i class="${sq ? "sq" : ""}" style="background:${c}"></i>${esc(t)}</span>`).join("")}</div>`;
 const facts = (arr) => `<p class="facts">${arr.filter(Boolean).map(esc).join('<span class="sep">/</span>')}</p>`;
-function head(title, muted, fs){ const when = D.demo ? "Demo · every number here is made up" : pulled ? `${dLong(D.range.end)} · synced ${pulled.toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"})}` : ""; return `<div class="topline"><div class="word">${MARK}<b style="font-weight:600">Health<span>Grid</span></b></div><p class="dateline"><span>${esc(when)}</span><span class="sync" id="sync">${syncHTML()}</span></p></div><h1>${esc(title)} <span class="muted">${esc(muted || "")}</span></h1>${facts(fs || [])}`; }
+const SYNC_METRIC_LABELS = {profile:"Profile",steps:"Steps",total_calories:"Calories",active_minutes:"Active minutes",resting_hr:"Resting heart rate",hrv:"HRV",sleep:"Sleep",exercise:"Activities",spo2:"Blood oxygen",respiratory_rate:"Breathing rate",skin_temp:"Skin temperature",weight:"Weight",workout_hr:"Workout heart rate"};
+const metricLabel = k => SYNC_METRIC_LABELS[k] || k;
+const metricState = (k, source = D.metric_sync || {}) => source[k] || {};
+const metricFailed = (k, source = D.metric_sync || {}) => ["stale","error"].includes(metricState(k, source).status);
+const failedMetrics = (source = D.metric_sync || {}) => Object.keys(source).filter(k => metricFailed(k, source));
+const syncDate = stamp => stamp ? new Date(stamp).toLocaleString("en-GB", {day:"numeric",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit"}) : "never";
+function syncAlert(){
+  const failed = failedMetrics();
+  if (!failed.length) return "";
+  const details = failed.map(k => {
+    const m = metricState(k);
+    const count = k === "workout_hr" && m.failed_windows ? ` (${m.cached_windows} of ${m.failed_windows} failed workouts cached)` : "";
+    return `${metricLabel(k)}: ${m.status === "stale" ? "stale, last success " + syncDate(m.last_success) : "failed, no cached data"}${count}`;
+  });
+  return `<p class="sync-alert" role="status"><b>Partial sync.</b> ${details.map(esc).join("; ")}. <a href="#about">Sync details</a></p>`;
+}
+function head(title, muted, fs){ const when = D.demo ? "Demo · every number here is made up" : pulled ? `${dLong(D.range.end)} · ${failedMetrics().length ? "last attempt" : "synced"} ${pulled.toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"})}` : ""; return `<div class="topline"><div class="word">${MARK}<b style="font-weight:600">Health<span>Grid</span></b></div><p class="dateline"><span>${esc(when)}</span><span class="sync" id="sync">${syncHTML()}</span></p></div>${syncAlert()}<h1>${esc(title)} <span class="muted">${esc(muted || "")}</span></h1>${facts(fs || [])}`; }
 const pl = (n, one, many) => `${nf(n)} ${n === 1 ? one : (many || one + "s")}`;
 const pct = (a, b) => a != null && b ? Math.round(100 * (a / b - 1)) : null;
 const signed = (v, u="") => v == null ? "–" : (v > 0 ? "+" : v < 0 ? "−" : "±") + nf(Math.abs(v), Number.isInteger(v) ? 0 : 1) + u;
@@ -517,6 +535,9 @@ function screenToday(){
   let title = "Recovery is on track.", muted = hrv ? `HRV is ${nf(hrv.latest)} ms, close to your 30-day average.` : "";
   if (dHrv != null && dHrv <= -15) { title = "Recovery is below your baseline."; muted = `HRV is ${nf(hrv.latest)} ms, ${Math.abs(dHrv)}% under your 30-day average.`; }
   else if (dHrv != null && dHrv >= 10) { title = "Recovery looks strong."; muted = `HRV is ${nf(hrv.latest)} ms, ${dHrv}% over your 30-day average.`; }
+  if (metricFailed("hrv") || metricFailed("resting_hr")) {
+    title = "Recovery data needs a sync."; muted = "The last available numbers are shown below.";
+  }
   const cards = [card({title:"Your grid", span:"s3", foot:false, chart:(host, an) => theGrid(host, {animate:an}),
     legend:`<div class="hm-legend"><span>Each row is shaded against your own last ${daily.length} days</span><span class="sc">Lower <i style="background:var(--g1)"></i><i style="background:var(--g2)"></i><i style="background:var(--g3)"></i><i style="background:var(--g4)"></i> Better</span></div>`})];
   if (lastNight) cards.push(card({title:"Sleep last night", big:hm(lastNight.asleep), tag: sl ? `7-day ${hm(sl.avg_7d)}` : null,
@@ -532,8 +553,8 @@ function screenToday(){
       series:[{name:"HRV", values:h.map(r=>r.hrv), cls:"l2"}, {name:"30-day avg", values:base, cls:"l3"}], vfmt:v=>nf(v,1)+" ms", yfmt:t=>nf(t)}),
       legend: legend([["var(--cool)","HRV (ms)"],["var(--text-2)","Trailing 30-day average"]])}));
   }
-  const st = lastN("steps", 14);
-  if (st.length) cards.push(card({title:"Steps, 14 days", big:nf(today.steps), bigRaw:today.steps, unit:"today", sub:`7-day average ${nf(B.steps && B.steps.avg_7d)}`, subMuted:true,
+  const st = lastN("steps", 14), shownSteps = metricFailed("steps") ? latest("steps") || {} : today;
+  if (st.length) cards.push(card({title:"Steps, 14 days", big:nf(shownSteps.steps), bigRaw:shownSteps.steps, unit:metricFailed("steps") && shownSteps.date ? dShort(shownSteps.date) : "today", sub:`7-day average ${nf(B.steps && B.steps.avg_7d)}`, subMuted:true,
     chart:(host, an) => barChart(host, {dates:st.map(r=>r.date), values:st.map(r=>r.steps), unit:2000, highlight:"last", hiCls:"cool", h:150, animate:an, label:"Steps per day", yfmt:t=>t>=1000?nf(t/1000)+"k":nf(t),
       tip:i=>`<b>${dLong(st[i].date)}</b>${nf(st[i].steps)} steps`})}));
   const w = D.weight || [];
@@ -568,9 +589,11 @@ function checklistCard(){
     bedtime:  it => { if (!lastNight || lastNight.date !== todayStr) return false; const d = new Date(lastNight.start); let h = d.getHours() + d.getMinutes()/60; if (h < 12) h += 24; const [th, tm] = String(t(it, "23:00")).split(":").map(Number); let lim = th + (tm||0)/60; if (lim < 12) lim += 24; return h <= lim; },
     weigh_in: it => (D.weight || []).some(w => w.date === todayStr),
   };
+  const deps = {steps:"steps",active:"active_minutes",activity:"exercise",walk:"exercise",sleep:"sleep",bedtime:"sleep",weigh_in:"weight"};
   const rows = items.map((it, i) => {
-    const isAuto = !!AUTO[it.auto], a = isAuto && fresh ? AUTO[it.auto](it) : null, on = isAuto ? !!a : !!saved[i];
-    const note = isAuto ? (fresh ? "auto" : "sync to check") : "";
+    const isAuto = !!AUTO[it.auto], stale = metricFailed(deps[it.auto]), ready = fresh && !stale;
+    const a = isAuto && ready ? AUTO[it.auto](it) : null, on = isAuto ? !!a : !!saved[i];
+    const note = isAuto ? (stale ? "stale · sync to check" : ready ? "auto" : "sync to check") : "";
     return `<label class="check"><input type="checkbox" data-i="${i}" ${on ? "checked" : ""} ${isAuto ? "disabled" : ""}>${esc(it.label)}${note ? `<span class="auto">${note}</span>` : ""}</label>`; }).join("");
   setTimeout(() => document.querySelectorAll(".check input:not([disabled])").forEach(cb => cb.addEventListener("change", () => { saved[cb.dataset.i] = cb.checked; try { localStorage.setItem(key, JSON.stringify(saved)); } catch(e) {} })));
   return card({title:"Today's checklist", html:`<div>${rows}</div>`, foot:"Saved in this browser"});
@@ -666,7 +689,8 @@ function screenActivity(){
   }
   const W = D.weekly || [];
   cards.push(card({title:"Week by week", span:"s3", html:`<table><thead><tr><th>Week of</th><th class="n">Steps/day</th><th class="n">Active min</th><th class="n">Activities</th><th class="n">Workouts</th><th class="n">Walk km</th><th class="n">Sleep/night</th></tr></thead><tbody>${W.slice().reverse().map(w => `<tr><td>${dShort(w.week)}</td><td class="n">${nf(w.steps_avg)}</td><td class="n">${nf(w.active_min_total)}</td><td class="n">${nf(w.activities)}</td><td class="n">${nf(w.workouts)}</td><td class="n">${nf(w.walk_km,1)}</td><td class="n">${hm(w.sleep_avg)}</td></tr>`).join("")}</tbody></table>`}));
-  return head(title, muted, [`${nf(today.steps)} steps today`, `${nf(am7)} active min this week`, `${pl(other.length, "activity", "activities")}, ${pl(w14.length, "workout")} in 14 days`]) + `<div class="grid">${cards.join("")}</div>`;
+  const shownSteps = metricFailed("steps") ? latest("steps") || {} : today;
+  return head(title, muted, [`${nf(shownSteps.steps)} steps ${metricFailed("steps") && shownSteps.date ? dShort(shownSteps.date) : "today"}`, `${nf(am7)} active min this week`, `${pl(other.length, "activity", "activities")}, ${pl(w14.length, "workout")} in 14 days`]) + `<div class="grid">${cards.join("")}</div>`;
 }
 
 function screenBody(){
@@ -689,16 +713,21 @@ function screenAbout(){
   const os = D.other_sources || {}, app = D.app || {}, vs = app.versions || [], v = vs[0];
   const REPO = "https://github.com/TeaTax16/healthgrid", ext = (href, t) => `<a href="${href}" target="_blank" rel="noopener">${esc(t)}</a>`;
   const row = (a, b) => `<div><span>${a}</span><span>${b}</span></div>`;
-  const STATUS = {ok:"Connected", partial:"Some data missing", skipped:"Skipped", no_export:"Not added yet", empty:"No workouts", demo:"Demo"};
+  const STATUS = {ok:"Connected", partial:"Some metrics failed", skipped:"Skipped", no_export:"Not added yet", empty:"No workouts", demo:"Demo"};
   const src = Object.values(D.sources || {}).map(x => row(esc(x.label.replace(" (export -)", "").replace("(export None)", "").trim()), esc(STATUS[x.status] || x.status))).join("");
   const other = Object.entries(os).map(([k, t]) => row(esc(k === "apple_health" ? "Apple Health" : k.replace(/_/g, " ")) + " (not used)", nf(Object.values(t).reduce((n,x)=>n+x.records,0)) + " records")).join("");
   const warns = (D.warnings || []).map(w => `<li>${esc(w)}</li>`).join("");
   const year = (d) => pd(d).toLocaleDateString("en-GB", {day:"numeric", month:"short", year:"numeric"});
   const cards = [
     card({title:"HealthGrid", foot:false, big: v ? esc(v.version) : null, html:`<div class="rows" style="margin-top:14px">${v ? row("Released", year(v.date)) : ""}${app.build ? row("Build", ext(`${REPO}/commit/${app.build}`, app.build)) : ""}${row("Code", ext(REPO, "GitHub"))}${row("Licence", ext(REPO + "/blob/main/LICENSE", "MIT"))}</div>`}),
-    card({title:"Data", foot:false, html:`<div class="rows">${row("Last sync", pulled ? pulled.toLocaleString("en-GB",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"}) : "–")}${row("Days of data", nf(daily.length))}${daily.length ? row("Since", year(daily[0].date)) : ""}${row("Looks back", nf(D.range.days) + " days")}</div>`}),
+    card({title:"Data", foot:false, html:`<div class="rows">${row(failedMetrics().length ? "Last sync attempt" : "Last sync", pulled ? pulled.toLocaleString("en-GB",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"}) : "–")}${row("Days of data", nf(daily.length))}${daily.length ? row("Since", year(daily[0].date)) : ""}${row("Looks back", nf(D.range.days) + " days")}</div>`}),
     card({title:"Sources", foot:false, html:`<div class="rows">${src}${other}</div>`}),
   ];
+  const syncRows = Object.entries(D.metric_sync || {}).map(([k, m]) => {
+    const label = {ok:"Current", empty:"No data returned", stale:"Stale", error:"Failed", unavailable:"Not available"}[m.status] || m.status;
+    return row(esc(metricLabel(k)), `<span${metricFailed(k) ? ' style="color:var(--err)"' : ""}>${esc(label)}${m.last_success ? " · " + esc(syncDate(m.last_success)) : ""}</span>`);
+  });
+  if (syncRows.length) cards.push(card({title:"Google Health sync by metric", span:"s3", foot:false, html:`<div class="rows">${syncRows.join("")}</div><p class="empty">Times show each metric's last successful request. Stale values stay in the current look-back window until the next successful request; no data returned means the request succeeded without any records.</p>`}));
   if (vs.length) cards.push(card({title:"What's new", span:"s3", foot:false, html: vs.map(x => `<div class="rel"><div><b>${esc(x.version)}</b><span>${dShort(x.date)}</span></div><ul>${x.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul></div>`).join("")}));
   cards.push(card({title:"How this works", span:"s3", foot:false, html:`<div class="prose"><p>Every number comes from your own data. Your band syncs to the Fitbit app, Google Health passes it on, and HealthGrid picks it up each time you open this page.</p><p>Google asks you to sign in again about once a week. When it does, a button appears at the top of the page.</p><p>Recovery compares your HRV and resting heart rate with your own 30-day average. It isn't Fitbit's readiness score, and none of this is medical advice.</p>${warns ? `<p style="color:var(--text-2)">Notes from the last sync:</p><ul style="color:var(--text-2);font-size:14px;margin:0;padding-left:18px">${warns}</ul>` : ""}</div>`}));
   return head("About HealthGrid.", "", [`${nf(daily.length)} days of Fitbit Air data`, pl(activities.filter(s => s.type !== "WALKING").length, "activity", "activities"), pl(activities.filter(s => s.type === "WALKING").length, "walk"), pl(workouts.length, "Hevy workout")]) + `<div class="grid">${cards.join("")}</div>`;
@@ -803,6 +832,7 @@ function syncHTML(){
     case "paste":  return `<span>1. <a href="${esc(sync.msg)}" target="_blank" rel="noopener">Approve with Google</a>. It ends on a page that can't load; that's expected.</span><span>2. Copy that page's address and paste it here:</span><input id="signinurl" type="url" placeholder="http://localhost:8199/?…" aria-label="Address from the sign-in page" autocomplete="off"><button type="button" id="signindone">Finish</button>`;
     case "upload": return `<i class="spin"><b></b></i>reading your Hevy export…`;
     case "note":   return esc(sync.msg);
+    case "partial":return `<span title="${esc(sync.msg)}">partial sync · ${esc(sync.msg)}</span>`;
     case "setup":  return `Google isn't set up yet. <a href="#settings">Open settings</a>`;
     case "retry":  return `${esc(sync.msg)} <button type="button" id="signin">Sign in to Google</button>`;
     case "wait":   return `<i class="spin"><b></b></i>finish signing in in the browser tab that opened…`;
@@ -814,14 +844,16 @@ function syncHTML(){
 function setSync(state, msg){
   sync = {state, msg: msg || ""};
   const el = document.getElementById("sync"); if (!el) return;
-  el.className = "sync" + (state === "error" ? " err" : ""); el.innerHTML = syncHTML();
+  el.className = "sync" + (["error","partial"].includes(state) ? " err" : ""); el.innerHTML = syncHTML();
 }
 async function api(path, body){ const r = await fetch(path, {method:"POST", body}); return r.json(); }
 const typing = () => [...document.querySelectorAll("#app input:not([type=file]):not([type=checkbox])")].some(i => i.value || i === document.activeElement);   // don't reload over it
 function handle(r){
-  if (r.status === "ok") {
-    if (r.pulled_at && r.pulled_at !== D.pulled_at) { if (typing()) return setSync("none"); sessionStorage.setItem("justSynced", "1"); location.reload(); }
-    else setSync("none");
+  if (r.status === "ok" || r.status === "partial") {
+    const failed = failedMetrics(r.metric_sync || {});
+    const showStatus = () => r.status === "partial" ? setSync("partial", failed.map(metricLabel).join(", ") || "some requests failed") : setSync("none");
+    if (r.pulled_at && r.pulled_at !== D.pulled_at) { if (typing()) return showStatus(); sessionStorage.setItem("justSynced", "1"); location.reload(); }
+    else showStatus();
   } else if (r.status === "signin_needed") { pasteSignin = r.signin === "paste"; setSync("signin"); }
   else if (r.status === "setup_needed") setSync("setup");
   else setSync("error", r.message);

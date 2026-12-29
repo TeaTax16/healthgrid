@@ -59,8 +59,18 @@ async function load() {
   }
 }
 // A short note when the numbers can't be taken as current, otherwise nothing.
-function note(d) {
+function metricFailed(d, key) {
+  return ["stale", "error"].includes((d.metric_sync || {})[key]?.status);
+}
+function note(d, keys = ["sleep","hrv","resting_hr","steps","active_minutes"]) {
   if (d.signin) return "Sign in";
+  const failed = keys.filter(k => metricFailed(d, k));
+  if (failed.length) {
+    const times = failed.map(k => d.metric_sync[k].last_success).filter(Boolean).sort();
+    if (!times.length || times.length !== failed.length) return "Sync failed";
+    const at = new Date(times[0]);
+    return isToday(isoDay(at)) ? `Stale ${clock(at)}` : `Stale ${weekday(isoDay(at))}`;
+  }
   const at = new Date(d.pulled_at);
   if (Date.now() - at < (d.offline ? 1 : 3) * 36e5) return "";
   return isToday(isoDay(at)) ? `at ${clock(at)}` : `${weekday(isoDay(at))} ${clock(at)}`;
@@ -79,8 +89,8 @@ function row(into, height) {
   if (height) s.size = new Size(0, height);
   return s;
 }
-function heading(into, name, d, when) {
-  const s = row(into), n = note(d);
+function heading(into, name, d, when, keys) {
+  const s = row(into), n = note(d, keys);
   text(s, name, label, C.soft); s.addSpacer(6);
   text(s, n || when, small, n ? C.bad : C.soft);
 }
@@ -130,22 +140,22 @@ function bigNumber(w, value, sub, colour) {
   w.addSpacer();
 }
 function sleep(w, d) {
-  const s = d.sleep; if (!s) return empty(w, "Sleep");
-  heading(w, "Sleep", d, isToday(s.date) ? "Last night" : weekday(s.date));
+  const s = d.sleep; if (!s) return empty(w, "Sleep", note(d, ["sleep"]));
+  heading(w, "Sleep", d, isToday(s.date) ? "Last night" : weekday(s.date), ["sleep"]);
   bigNumber(w, hm(s.value), s.nap ? `+ ${hm(s.nap)} nap` : s.avg_7d ? `${signed(s.value - s.avg_7d)} min vs 7-day` : "asleep");
   columns(w, s.days, { width: inner, height: inner - 80, rows: 5, unit: 120, step: 60, colour: C.now });
 }
 function recovery(w, d) {
-  const h = d.hrv, r = d.resting_hr; if (!h) return empty(w, "Recovery");
+  const h = d.hrv, r = d.resting_hr; if (!h) return empty(w, "Recovery", note(d, ["hrv","resting_hr"]));
   const change = h.avg_30d ? Math.round(100 * (h.value / h.avg_30d - 1)) : null;
-  heading(w, "HRV", d, isToday(h.date) ? "Today" : weekday(h.date));
+  heading(w, "HRV", d, isToday(h.date) ? "Today" : weekday(h.date), ["hrv","resting_hr"]);
   bigNumber(w, `${whole(h.value)} ms`, change == null ? "no average yet" : `${signed(change)}% vs 30-day`, change >= 10 ? C.ok : change != null && change <= -15 ? C.bad : C.soft);
   strip(w, h.levels, Math.floor((inner - 4 * 6) / 7), 4);
   if (r) { w.addSpacer(8); const s = row(w); text(s, "Resting HR", small, C.soft); s.addSpacer(); text(s, `${whole(r.value)} bpm`, mono); }
 }
 function steps(w, d) {
-  const s = d.steps; if (!s) return empty(w, "Steps");
-  heading(w, "Steps", d, isToday(s.date) ? "Today" : weekday(s.date));
+  const s = d.steps; if (!s) return empty(w, "Steps", note(d, ["steps"]));
+  heading(w, "Steps", d, isToday(s.date) ? "Today" : weekday(s.date), ["steps"]);
   bigNumber(w, whole(s.value), s.avg_7d ? `7-day average ${whole(s.avg_7d)}` : "steps");
   columns(w, s.days, { width: inner, height: inner - 80, rows: 5, unit: 2000, step: 1000, colour: C.cool });
 }
@@ -174,16 +184,17 @@ function bigGrid(w, d) {
     w.addSpacer(5); strip(w, g.levels, size, gap);
   });
 }
-function empty(w, name) { text(w, name, label, C.soft); w.addSpacer(); text(w, "No data yet", small, C.soft); }
+function empty(w, name, problem) { text(w, name, label, C.soft); w.addSpacer(); text(w, problem || "No data yet", small, problem ? C.bad : C.soft); }
 
 /* ---------- lock screen ---------- */
 const short = v => v >= 1000 ? `${(Math.floor(v / 100) / 10).toFixed(1)}k` : whole(v);
 const facts = d => [
-  d.sleep && ["Sleep", hm(d.sleep.value), d.sleep.date], d.hrv && ["HRV", `${whole(d.hrv.value)} ms`, d.hrv.date], d.steps && ["Steps", whole(d.steps.value), d.steps.date],
+  d.sleep && ["Sleep", hm(d.sleep.value), d.sleep.date, "sleep"], d.hrv && ["HRV", `${whole(d.hrv.value)} ms`, d.hrv.date, "hrv"], d.steps && ["Steps", whole(d.steps.value), d.steps.date, "steps"],
 ].filter(Boolean);
 function lockWide(w, d) {
-  facts(d).forEach(([name, value, date]) => {
-    const s = row(w); text(s, isToday(date) ? name : `${name}, ${weekday(date)}`, Font.regularSystemFont(13)).textOpacity = .7; s.addSpacer(); text(s, value, Font.semiboldSystemFont(13));
+  facts(d).forEach(([name, value, date, key]) => {
+    const shown = metricFailed(d, key) ? name + " · stale" : isToday(date) ? name : `${name}, ${weekday(date)}`;
+    const s = row(w); text(s, shown, Font.regularSystemFont(13)).textOpacity = .7; s.addSpacer(); text(s, value, Font.semiboldSystemFont(13));
   });
 }
 function lockRound(w, d) {
@@ -192,11 +203,14 @@ function lockRound(w, d) {
     : d.sleep && ["SLEEP", `${Math.floor(Math.round(d.sleep.value) / 60)}:${pad(Math.round(d.sleep.value) % 60)}`];
   w.addAccessoryWidgetBackground = true;
   const [name, value] = pick || ["", "–"];
-  text(w, name, Font.mediumSystemFont(9)).centerAlignText();
+  const key = WHICH.startsWith("step") ? "steps" : WHICH.startsWith("rec") || WHICH.startsWith("hrv") ? "hrv" : "sleep";
+  text(w, metricFailed(d, key) ? "STALE" : name, Font.mediumSystemFont(9)).centerAlignText();
   text(w, value, Font.semiboldSystemFont(18)).centerAlignText();
 }
 function lockLine(w, d) {
-  w.addText([d.sleep && hm(d.sleep.value), d.hrv && `HRV ${whole(d.hrv.value)}`, d.steps && `${short(d.steps.value)} steps`].filter(Boolean).join(" · ") || "No data yet");
+  const values = [d.sleep && hm(d.sleep.value), d.hrv && `HRV ${whole(d.hrv.value)}`, d.steps && `${short(d.steps.value)} steps`].filter(Boolean);
+  const stale = ["sleep","hrv","steps"].some(k => metricFailed(d, k));
+  w.addText((stale ? "Stale · " : "") + (values.join(" · ") || "No data yet"));
 }
 
 /* ---------- put it together ---------- */
