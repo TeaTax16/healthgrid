@@ -56,7 +56,7 @@ Whatever reaches `main` runs on your server, so only merge what you trust. Chang
 | Page stopped loading after a Tailscale update | `docker restart health-dashboard` |
 | Try something without pushing it | `./deploy.sh root@your-server` (the next push replaces it) |
 
-Updates never touch your sign-in, data, Hevy files, `profile.json` or `.env`.
+Updates never overwrite your server's sign-in, data, Hevy files, `profile.json` or `.env`. On the first manual deploy, `deploy.sh` copies an existing local `profile.json` if the server doesn't have one yet.
 
 ## What isn't in Settings
 
