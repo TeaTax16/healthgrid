@@ -144,6 +144,7 @@ def build(data: dict | None = None, profile: dict | None = None) -> dict:
         "pulled_at": data["pulled_at"],
         "range": data["range"],
         "sources": data["sources"],
+        "metric_sync": data.get("metric_sync", {}),
         "other_sources": data.get("other_sources", {}),
         "me": {
             "name": profile.get("name"),
@@ -183,7 +184,10 @@ def write_page(payload: dict, target: Path) -> int:
 
 def main() -> int:
     payload = build()
-    (ROOT / "dashboard_data.json").write_text(json.dumps(payload, indent=2, ensure_ascii=False))
+    target = ROOT / "dashboard_data.json"
+    tmp = target.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False))
+    tmp.replace(target)
     try:
         size = write_page(payload, PAGE)
     except (OSError, ValueError) as e:

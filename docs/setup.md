@@ -29,6 +29,20 @@ Click **Sign in to Google** and tick all four permissions. Google warns that the
 
 Each time you load the page it shows the last data straight away, syncs in the background, and reloads if anything changed. It syncs at most once a minute. The data is only as fresh as your band's last sync to the Fitbit app.
 
+If an individual Google Health request fails, HealthGrid keeps its last successful
+records within the current look-back window and shows a partial-sync warning with
+the affected metric and its last successful sync time. A successful request that
+returns no records clears the old values; optional data types that aren't available
+are shown as such. See **About** for each metric's sync status. This also keeps the
+last data for a failed workout heart-rate request. It never invents new days or
+values from stale data.
+
+After the next successful request, the warning clears and the newly returned
+records replace the cache. If the request fails before any data can be read, the
+previous page stays in place with its sync error. Copy the widget script again
+from Settings to see the corresponding stale-data labels on iPhone widgets.
+
+
 ## 3. Add Hevy (optional)
 
 No key needed. Export your workouts as a CSV from the Hevy app, then use **Upload Hevy CSV** in Settings or on the Activity screen. The newest file is used.

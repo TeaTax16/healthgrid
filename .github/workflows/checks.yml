@@ -22,6 +22,8 @@ jobs:
           pip install -q -r requirements.txt
           python -c "import pull, render, serve, update"
           python demo.py --seed 1
+      - name: Regression tests
+        run: python -m unittest discover -s tests
       - name: Scripts parse
         run: sh -n deploy.sh && sh -n setup-autoupdate.sh
       - name: Container builds
